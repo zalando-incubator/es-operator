@@ -507,6 +507,44 @@ func (c *ESClient) GetIndices() ([]ESIndex, error) {
 	return returnStruct, nil
 }
 
+// GetIndexReplicas returns the number_of_replicas setting of all indices,
+// including closed and hidden ones. It is -1 if the setting is unknown.
+func (c *ESClient) GetIndexReplicas(ctx context.Context) (map[string]int32, error) {
+	resp, err := resty.NewWithClient(&http.Client{Transport: http.DefaultTransport}).R().
+		SetContext(ctx).
+		Get(c.Endpoint.String() + "/_all/_settings/index.number_of_replicas?flat_settings=true&expand_wildcards=all")
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.StatusCode() != http.StatusOK {
+		return nil, fmt.Errorf("code status %d - %s", resp.StatusCode(), resp.Body())
+	}
+
+	var indices map[string]struct {
+		Settings map[string]string `json:"settings"`
+	}
+	err = json.Unmarshal(resp.Body(), &indices)
+	if err != nil {
+		return nil, err
+	}
+
+	replicas := make(map[string]int32, len(indices))
+	for name, index := range indices {
+		value, ok := index.Settings["index.number_of_replicas"]
+		if !ok {
+			replicas[name] = -1
+			continue
+		}
+		n, err := strconv.ParseInt(value, 10, 32)
+		if err != nil {
+			return nil, err
+		}
+		replicas[name] = int32(n)
+	}
+	return replicas, nil
+}
+
 func (c *ESClient) UpdateIndexSettings(indices []ESIndex) error {
 
 	if len(indices) == 0 {
@@ -518,6 +556,12 @@ func (c *ESClient) UpdateIndexSettings(indices []ESIndex) error {
 		return err
 	}
 
+	return c.SetIndexReplicas(indices)
+}
+
+// SetIndexReplicas sets the number_of_replicas of the indices without waiting
+// for a green cluster.
+func (c *ESClient) SetIndexReplicas(indices []ESIndex) error {
 	for _, index := range indices {
 		c.logger().Infof("Setting number_of_replicas for index '%s' to %d.", index.Index, index.Replicas)
 		resp, err := resty.NewWithClient(&http.Client{Transport: http.DefaultTransport}).R().

@@ -1,8 +1,15 @@
 package operator
 
 import (
+	"context"
+	"net/http"
+	"net/url"
 	"testing"
 	"time"
+
+	"github.com/jarcoal/httpmock"
+	log "github.com/sirupsen/logrus"
+	zfake "github.com/zalando-incubator/es-operator/pkg/client/clientset/versioned/fake"
 
 	"github.com/zalando-incubator/es-operator/pkg/clientset"
 	"k8s.io/client-go/kubernetes/fake"
@@ -430,6 +437,140 @@ func TestEDSReplicasEnforcesMinimumOne(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			actual := edsReplicas(tc.eds)
 			assert.Equal(t, tc.expected, actual)
+		})
+	}
+}
+
+func TestUpdateIgnoresUnchangedResourceVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		newRV           string
+		expectCancelled bool
+	}{
+		{name: "re-list with same resourceVersion", newRV: "1", expectCancelled: false},
+		{name: "real update", newRV: "2", expectCancelled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldEDS := &zv1.ElasticsearchDataSet{ObjectMeta: metav1.ObjectMeta{UID: "uid", ResourceVersion: "1"}}
+			newEDS := oldEDS.DeepCopy()
+			newEDS.ResourceVersion = tc.newRV
+
+			cancelled := false
+			doneCh := make(chan struct{}, 1)
+			doneCh <- struct{}{}
+			operator := &ElasticsearchOperator{
+				operatorID: "other-operator",
+				logger:     log.WithFields(log.Fields{}),
+				operating: map[types.UID]operatingEntry{
+					"uid": {cancel: func() { cancelled = true }, doneCh: doneCh, logger: log.WithFields(log.Fields{})},
+				},
+			}
+
+			operator.update(oldEDS, newEDS)
+			assert.Equal(t, tc.expectCancelled, cancelled)
+		})
+	}
+}
+
+func TestApplyScalingOperation(t *testing.T) {
+	const (
+		putAURL = "PUT http://elasticsearch:9200/a/_settings"
+		putBURL = "PUT http://elasticsearch:9200/b/_settings"
+	)
+
+	for _, tc := range []struct {
+		name               string
+		replicas           string
+		health             string
+		expectedWaitStatus string
+		expectedPuts       map[string]int
+		expectErr          bool
+	}{
+		{
+			name:               "not applied yet waits for green and updates all indices",
+			replicas:           `{"a":{"settings":{"index.number_of_replicas":"1"}},"b":{"settings":{"index.number_of_replicas":"1"}}}`,
+			health:             "green",
+			expectedWaitStatus: "green",
+			expectedPuts:       map[string]int{putAURL: 1, putBURL: 1},
+		},
+		{
+			name:               "not applied yet on yellow cluster fails",
+			replicas:           `{"a":{"settings":{"index.number_of_replicas":"1"}},"b":{"settings":{"index.number_of_replicas":"1"}}}`,
+			health:             "yellow",
+			expectedWaitStatus: "green",
+			expectedPuts:       map[string]int{putAURL: 0, putBURL: 0},
+			expectErr:          true,
+		},
+		{
+			name:         "partially applied updates remaining indices without waiting for green",
+			replicas:     `{"a":{"settings":{"index.number_of_replicas":"2"}},"b":{"settings":{"index.number_of_replicas":"1"}}}`,
+			health:       "yellow",
+			expectedPuts: map[string]int{putAURL: 0, putBURL: 1},
+		},
+		{
+			name:         "fully applied only removes the annotation",
+			replicas:     `{"a":{"settings":{"index.number_of_replicas":"2"}},"b":{"settings":{"index.number_of_replicas":"2"}}}`,
+			expectedPuts: map[string]int{putAURL: 0, putBURL: 0},
+		},
+		{
+			name:         "deleted indices are ignored",
+			replicas:     `{"a":{"settings":{"index.number_of_replicas":"2"}}}`,
+			expectedPuts: map[string]int{putAURL: 0, putBURL: 0},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			httpmock.Activate()
+			defer httpmock.DeactivateAndReset()
+
+			httpmock.RegisterResponder("GET", "http://elasticsearch:9200/_all/_settings/index.number_of_replicas",
+				httpmock.NewStringResponder(200, tc.replicas))
+			httpmock.RegisterResponder("PUT", "http://elasticsearch:9200/a/_settings",
+				httpmock.NewStringResponder(200, `{}`))
+			httpmock.RegisterResponder("PUT", "http://elasticsearch:9200/b/_settings",
+				httpmock.NewStringResponder(200, `{}`))
+			waitStatus := ""
+			httpmock.RegisterResponder("GET", "http://elasticsearch:9200/_cluster/health",
+				func(req *http.Request) (*http.Response, error) {
+					waitStatus = req.URL.Query().Get("wait_for_status")
+					return httpmock.NewStringResponse(200, `{"status":"`+tc.health+`"}`), nil
+				})
+
+			eds := &zv1.ElasticsearchDataSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "eds",
+					Namespace: "default",
+					Annotations: map[string]string{
+						esScalingOperationKey: `{"ScalingDirection":2,"IndexReplicas":[{"index":"a","pri":1,"rep":2},{"index":"b","pri":1,"rep":2}]}`,
+					},
+				},
+			}
+			zClient := zfake.NewSimpleClientset(eds)
+			endpoint, _ := url.Parse("http://elasticsearch:9200")
+			r := &EDSResource{
+				eds:      eds.DeepCopy(),
+				kube:     clientset.NewClientsetFromInterfaces(fake.NewSimpleClientset(), zClient, nil),
+				esClient: &ESClient{Endpoint: endpoint},
+			}
+
+			err := r.applyScalingOperation(context.Background())
+			if tc.expectErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			assert.Equal(t, tc.expectedWaitStatus, waitStatus)
+			info := httpmock.GetCallCountInfo()
+			for call, count := range tc.expectedPuts {
+				assert.Equal(t, count, info[call], call)
+			}
+			updated, err := zClient.ZalandoV1().ElasticsearchDataSets("default").Get(context.Background(), "eds", metav1.GetOptions{})
+			require.NoError(t, err)
+			if tc.expectErr {
+				assert.Contains(t, updated.Annotations, esScalingOperationKey)
+			} else {
+				assert.NotContains(t, updated.Annotations, esScalingOperationKey)
+			}
 		})
 	}
 }
