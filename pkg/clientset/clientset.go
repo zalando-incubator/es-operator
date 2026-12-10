@@ -49,3 +49,13 @@ func NewClientset(kubeConfig *rest.Config) (*Clientset, error) {
 		mInterface: mClient,
 	}, nil
 }
+
+// NewClientsetFromInterfaces creates a Clientset from existing clients, e.g.
+// fake clients in tests.
+func NewClientsetFromInterfaces(client kubernetes.Interface, zClient clientset.Interface, mClient metrics.Interface) *Clientset {
+	return &Clientset{
+		Interface:  client,
+		zInterface: zClient,
+		mInterface: mClient,
+	}
+}

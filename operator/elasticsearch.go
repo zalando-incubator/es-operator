@@ -215,6 +215,13 @@ func (o *ElasticsearchOperator) update(oldObj, newObj interface{}) {
 		return
 	}
 
+	// A re-list (e.g. after the API server restarts) emits an update for
+	// every object even if nothing changed. Don't cancel in-flight
+	// operations for these no-op events.
+	if oldEDS, ok := oldObj.(*zv1.ElasticsearchDataSet); ok && oldEDS.ResourceVersion != "" && oldEDS.ResourceVersion == newEDS.ResourceVersion {
+		return
+	}
+
 	err := o.operateEDS(newEDS, false)
 	if err != nil {
 		log.Errorf("Add failed, this is bad!: %v", err)
@@ -639,7 +646,7 @@ func (r *EDSResource) applyScalingOperation(ctx context.Context) error {
 	}
 
 	if operation != nil && operation.ScalingDirection != NONE {
-		err = r.esClient.UpdateIndexSettings(operation.IndexReplicas)
+		err = r.applyIndexReplicas(ctx, operation.IndexReplicas)
 		if err != nil {
 			return err
 		}
@@ -649,6 +656,49 @@ func (r *EDSResource) applyScalingOperation(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// applyIndexReplicas sets the number of replicas of the indices of a scaling
+// operation. Indices which already have the desired number of replicas are
+// skipped, so that an operation that was interrupted (e.g. because the
+// operator loop was cancelled before the 'scaling-operation' annotation was
+// removed) can be completed.
+func (r *EDSResource) applyIndexReplicas(ctx context.Context, desired []ESIndex) error {
+	if len(desired) == 0 {
+		return nil
+	}
+
+	current, err := r.esClient.GetIndexReplicas(ctx)
+	if err != nil {
+		return err
+	}
+
+	pending := make([]ESIndex, 0, len(desired))
+	inProgress := false
+	for _, index := range desired {
+		replicas, ok := current[index.Index]
+		switch {
+		case !ok:
+			// the index has been deleted in the meantime.
+		case replicas == index.Replicas:
+			inProgress = true
+		default:
+			pending = append(pending, index)
+		}
+	}
+
+	if len(pending) == 0 {
+		return nil
+	}
+
+	if inProgress {
+		// The operation has already been partially applied. Don't wait for a
+		// green cluster: it might not turn green before the operation is
+		// completed and the EDS can be scaled again.
+		return r.esClient.SetIndexReplicas(pending)
+	}
+
+	return r.esClient.UpdateIndexSettings(pending)
 }
 
 // removeScalingOperationAnnotation removes the 'scaling-operation' annotation

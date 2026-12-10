@@ -323,6 +323,23 @@ func TestGetIndices(t *testing.T) {
 
 }
 
+func TestGetIndexReplicas(t *testing.T) {
+	httpmock.Activate()
+	defer httpmock.DeactivateAndReset()
+
+	httpmock.RegisterResponder("GET", "http://elasticsearch:9200/_all/_settings/index.number_of_replicas",
+		httpmock.NewStringResponder(200, `{"a":{"settings":{"index.number_of_replicas":"1"}},".hidden":{"settings":{"index.number_of_replicas":"2"}},"unknown":{"settings":{}}}`))
+
+	url, _ := url.Parse("http://elasticsearch:9200")
+	client := &ESClient{
+		Endpoint: url,
+	}
+
+	replicas, err := client.GetIndexReplicas(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, map[string]int32{"a": 1, ".hidden": 2, "unknown": -1}, replicas)
+}
+
 func TestUpdateIndexSettings(t *testing.T) {
 	httpmock.Activate()
 	defer httpmock.DeactivateAndReset()
