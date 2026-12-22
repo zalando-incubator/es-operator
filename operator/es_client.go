@@ -581,7 +581,7 @@ func (c *ESClient) SetIndexReplicas(indices []ESIndex) error {
 			// if the index doesn't exist ES would return a 404
 			if resp.StatusCode() == http.StatusNotFound {
 				log.Warnf("Index '%s' not found, assuming it has been deleted.", index.Index)
-				return nil
+				continue
 			}
 			return fmt.Errorf("code status %d - %s", resp.StatusCode(), resp.Body())
 		}
