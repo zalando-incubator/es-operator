@@ -589,3 +589,26 @@ func TestESSettingsMergeNonEmtpyTransientSettings(t *testing.T) {
 		})
 	}
 }
+
+func TestSetIndexReplicasContinuesAfter404(t *testing.T) {
+	httpmock.Activate()
+	defer httpmock.DeactivateAndReset()
+
+	httpmock.RegisterResponder("PUT", "http://elasticsearch:9200/deleted/_settings",
+		httpmock.NewStringResponder(http.StatusNotFound, `{}`))
+	httpmock.RegisterResponder("PUT", "http://elasticsearch:9200/live/_settings",
+		httpmock.NewStringResponder(http.StatusOK, `{}`))
+
+	endpoint, _ := url.Parse("http://elasticsearch:9200")
+	client := &ESClient{Endpoint: endpoint}
+
+	err := client.SetIndexReplicas([]ESIndex{
+		{Index: "deleted", Replicas: 2},
+		{Index: "live", Replicas: 2},
+	})
+
+	assert.NoError(t, err)
+	info := httpmock.GetCallCountInfo()
+	assert.Equal(t, 1, info["PUT http://elasticsearch:9200/deleted/_settings"])
+	assert.Equal(t, 1, info["PUT http://elasticsearch:9200/live/_settings"])
+}
